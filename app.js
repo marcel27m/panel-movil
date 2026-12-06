@@ -254,7 +254,7 @@ const V = {};
 // ---------------- vistas ----------------
 const evRow = e => { const d = d8(e.fecha); return `<div class="row" ${e.contrato_id ? `data-c="${e.contrato_id}" style="cursor:pointer"` : ""}><div style="display:flex;gap:12px;align-items:center;min-width:0">
   <div class="date"><div>${String(d.getDate()).padStart(2, "0")}</div><div>${MES[d.getMonth()]}</div></div><i class="dot" style="background:${COL[e.tipo] || COL.otro}"></i>
-  <div style="min-width:0"><div style="font-weight:500">${esc(e.titulo)}</div><div class="small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(e.cuenta || e.nota || "")}</div></div></div>
+  <div style="min-width:0"><div style="font-weight:500;overflow-wrap:anywhere">${esc(e.titulo)}</div><div class="small" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${esc(e.cuenta || e.nota || "")}</div></div></div>
   <div class="b" style="white-space:nowrap">${e.tipo === "aviso" ? `<span class="tag ${e.nivel}">${NIVEL[e.nivel]}</span>` : signed(e.importe, e.divisa)}</div></div>`; };
 const bindRows = () => $$("[data-c]").forEach(r => r.onclick = () => go("contrato", r.dataset.c));
 
@@ -290,20 +290,47 @@ async function activarHuella(btn, done) {
   }
 }
 
-let RANGO = 30, FILTRO = "todo";
+let RANGO = 30, FILTRO = "todo", VISTA = "lista", MESV = null, DIA = null;
+const MESL = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
 V.agenda = async () => {
-  const today = new Date(new Date().toDateString()), end = ymd(new Date(today.getTime() + RANGO * 864e5));
-  const ev = S.data.agenda.filter(e => e.fecha >= ymd(today) && e.fecha <= end && (FILTRO === "todo" || e.tipo === FILTRO));
+  const today = new Date(new Date().toDateString()), hoy = ymd(today);
+  const base = S.data.agenda.filter(e => FILTRO === "todo" || e.tipo === FILTRO);
+  let ev, cal = "";
+  if (VISTA === "cal") {
+    const m = MESV || new Date(today.getFullYear(), today.getMonth(), 1);
+    const start = new Date(m); start.setDate(1 - ((m.getDay() + 6) % 7));
+    const byDay = {}; base.forEach(e => (byDay[e.fecha] ||= []).push(e));
+    const cells = Array.from({length: 42}, (_, i) => { const d = new Date(start); d.setDate(start.getDate() + i); return d; });
+    const last = cells[35].getMonth() !== m.getMonth() ? 35 : 42;
+    const mk = ymd(m).slice(0, 7);
+    ev = DIA ? (byDay[DIA] || []) : base.filter(e => e.fecha.slice(0, 7) === mk);
+    cal = `<section class="card" style="padding:12px">
+      <div class="calnav"><button class="cbtn" data-mv="-1" aria-label="Mes anterior">‹</button><b>${MESL[m.getMonth()]} ${m.getFullYear()}</b><button class="cbtn" data-mv="1" aria-label="Mes siguiente">›</button></div>
+      <div class="cal">${["L", "M", "X", "J", "V", "S", "D"].map(x => `<div class="calh">${x}</div>`).join("")}
+      ${cells.slice(0, last).map(d => { const k = ymd(d), es = byDay[k] || [];
+        return `<button class="calc ${d.getMonth() !== m.getMonth() ? "out" : ""} ${k === hoy ? "today" : ""} ${k === DIA ? "sel" : ""}" data-d="${k}" aria-label="${d.getDate()} ${MESL[d.getMonth()]}${es.length ? `, ${es.length} eventos` : ""}">
+          <span>${d.getDate()}</span><i>${es.slice(0, 3).map(e => `<b style="background:${COL[e.tipo] || COL.otro}"></b>`).join("")}</i></button>`; }).join("")}</div></section>`;
+  } else {
+    const end = ymd(new Date(today.getTime() + RANGO * 864e5));
+    ev = base.filter(e => e.fecha >= hoy && e.fecha <= end);
+  }
   const cargos = ev.filter(e => e.importe < 0).reduce((a, e) => a - e.importe, 0), ingr = ev.filter(e => e.importe > 0 && e.divisa === "EUR").reduce((a, e) => a + e.importe, 0);
+  const titulo = VISTA === "cal" ? (DIA ? `${+DIA.slice(8)} de ${MESL[+DIA.slice(5, 7) - 1].toLowerCase()}` : `Todo ${MESL[(MESV || today).getMonth()].toLowerCase()}`) : "";
   await shell("Agenda", null, `
-    <div class="seg" role="group" aria-label="Periodo">${[[7, "7 días"], [30, "30 días"], [90, "3 meses"]].map(([k, l]) => `<button data-r="${k}" class="${RANGO === k ? "on" : ""}">${l}</button>`).join("")}</div>
-    <div style="display:flex;gap:6px;overflow-x:auto">${[["todo", "Todo"], ["seguro", "Seguros"], ["vivienda", "Vivienda"], ["ingreso", "Ingresos"], ["aviso", "Avisos"]].map(([k, l]) =>
-      `<button data-fl="${k}" style="border:1px solid ${FILTRO === k ? "var(--ink)" : "#DCDFE4"};background:${FILTRO === k ? "var(--ink)" : "#fff"};color:${FILTRO === k ? "#fff" : "#3A4049"};border-radius:16px;padding:7px 12px;font-size:13px;white-space:nowrap">${l}</button>`).join("")}</div>
-    <div class="card" style="display:flex;justify-content:space-between;gap:8px"><div><div class="small">Cargos</div><div class="b">${money(cargos)}</div></div><div><div class="small">Ingresos (€)</div><div class="b" style="color:var(--green)">${money(ingr)}</div></div><div><div class="small">Avisos</div><div class="b">${ev.filter(e => e.tipo === "aviso").length}</div></div></div>
-    <section class="card">${ev.map(evRow).join("") || `<p class="small">Nada en este periodo.</p>`}</section>
+    <div class="seg" role="group" aria-label="Vista">${[["lista", "Lista"], ["cal", "Calendario"]].map(([k, l]) => `<button data-v="${k}" class="${VISTA === k ? "on" : ""}">${l}</button>`).join("")}</div>
+    ${VISTA === "lista" ? `<div class="seg" role="group" aria-label="Periodo">${[[7, "7 días"], [30, "30 días"], [90, "3 meses"]].map(([k, l]) => `<button data-r="${k}" class="${RANGO === k ? "on" : ""}">${l}</button>`).join("")}</div>` : ""}
+    <div class="fchips">${[["todo", "Todo"], ["seguro", "Seguros"], ["vivienda", "Vivienda"], ["ingreso", "Ingresos"], ["aviso", "Avisos"]].map(([k, l]) =>
+      `<button data-fl="${k}" class="${FILTRO === k ? "on" : ""}">${k !== "todo" ? `<i class="dot" style="background:${COL[k]}"></i>` : ""}${l}</button>`).join("")}</div>
+    ${cal}
+    <div class="card tots"><div><div class="small">Cargos</div><div class="b">${money(cargos)}</div></div><div><div class="small">Ingresos (€)</div><div class="b" style="color:var(--green)">${money(ingr)}</div></div><div><div class="small">Avisos</div><div class="b">${ev.filter(e => e.tipo === "aviso").length}</div></div></div>
+    <section class="card">${titulo ? `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px"><h2>${titulo}</h2>${DIA ? `<button class="back" id="dall">Ver todo el mes</button>` : ""}</div>` : ""}${ev.map(evRow).join("") || `<p class="small">Nada ${VISTA === "cal" ? (DIA ? "este día" : "este mes") : "en este periodo"}.</p>`}</section>
     <p class="small">La copia incluye los próximos 4 meses.</p>`, "agenda");
+  $$("[data-v]").forEach(b => b.onclick = () => { VISTA = b.dataset.v; DIA = null; V.agenda(); });
   $$("[data-r]").forEach(b => b.onclick = () => { RANGO = +b.dataset.r; V.agenda(); });
   $$("[data-fl]").forEach(b => b.onclick = () => { FILTRO = b.dataset.fl; V.agenda(); });
+  $$("[data-mv]").forEach(b => b.onclick = () => { const m = MESV || new Date(today.getFullYear(), today.getMonth(), 1); MESV = new Date(m.getFullYear(), m.getMonth() + +b.dataset.mv, 1); DIA = null; V.agenda(); });
+  $$("[data-d]").forEach(b => b.onclick = () => { const k = b.dataset.d; if (k.slice(0, 7) !== ymd(MESV || today).slice(0, 7)) MESV = new Date(+k.slice(0, 4), +k.slice(5, 7) - 1, 1); DIA = DIA === k ? null : k; V.agenda(); });
+  $("#dall") && ($("#dall").onclick = () => { DIA = null; V.agenda(); });
   bindRows();
 };
 
