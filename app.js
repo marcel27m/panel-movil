@@ -6,8 +6,11 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const nf = (n, d = 2) => new Intl.NumberFormat("es-ES", {minimumFractionDigits: d, maximumFractionDigits: d, useGrouping: "always"}).format(n);
-const money = (n, c = "EUR", d = 2) => n == null ? "—" : `${nf(n, d)} ${c === "EUR" ? "€" : c}`;
-const signed = (n, c) => n == null ? `<span class="small">variable</span>` : `<span style="color:${n > 0 ? "var(--green)" : "var(--ink)"}">${n > 0 ? "+" : ""}${money(n, c)}</span>`;
+let PRIV = (() => { try { return localStorage.getItem("movil.privado") === "1"; } catch { return false; } })();   // ocultar cifras
+const money = (n, c = "EUR", d = 2) => n == null ? "—" : `${PRIV ? "••••" : nf(n, d)} ${c === "EUR" ? "€" : c}`;
+const signed = (n, c) => n == null ? `<span class="small">variable</span>` : `<span style="color:${n > 0 ? "var(--green)" : "var(--ink)"}">${n > 0 && !PRIV ? "+" : ""}${money(n, c)}</span>`;
+const qtyM = (n, s) => `${PRIV ? "••••" : new Intl.NumberFormat("es-ES", {maximumFractionDigits: 8}).format(n)} ${esc(s)}`;
+const EYE = on => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block">${on ? '<path d="m3 3 18 18"/><path d="M10.6 5.1A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17.6 17.6 0 0 0 2 12s3.6 7 10 7a10 10 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>' : '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'}</svg>`;
 const MES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
 const d8 = s => new Date(s.slice(0, 10) + "T00:00:00");
 const fdate = s => s ? d8(s).toLocaleDateString("es-ES", {day: "2-digit", month: "2-digit", year: "numeric"}) : "Sin fecha";
@@ -35,41 +38,114 @@ const idb = (() => {
     tickets: () => tx("tickets", "readonly", s => s.getAll()),
     putTicket: t => tx("tickets", "readwrite", s => s.put(t)),
     delTicket: id => tx("tickets", "readwrite", s => s.delete(id)),
+    del: k => tx("kv", "readwrite", s => s.delete(k)),
   };
 })();
 
 // ---------------- cifrado (mismo formato que el PC: PBKDF2-SHA256 + AES-256-GCM) ----------------
-async function deriveKey(password, salt, iter) {
-  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey({name: "PBKDF2", hash: "SHA-256", salt, iterations: iter}, base, {name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]);
+const rnd = n => crypto.getRandomValues(new Uint8Array(n));
+async function deriveRaw(password, salt, iter) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({name: "PBKDF2", hash: "SHA-256", salt, iterations: iter}, base, 256));
+}
+const aesKey = raw => crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+async function openWithKey(blob, key) {
+  const pt = await crypto.subtle.decrypt({name: "AES-GCM", iv: unb64(blob.nonce), additionalData: AAD}, key, unb64(blob.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
 }
 async function openBlob(blob, password) {
-  const key = await deriveKey(password, unb64(blob.salt), blob.iter);
-  const pt = await crypto.subtle.decrypt({name: "AES-GCM", iv: unb64(blob.nonce), additionalData: AAD}, key, unb64(blob.ct));
-  return {key, data: JSON.parse(new TextDecoder().decode(pt))};
+  const raw = await deriveRaw(password, unb64(blob.salt), blob.iter), key = await aesKey(raw);
+  return {key, raw, data: await openWithKey(blob, key)};
 }
-async function seal(obj, password) {
-  const salt = crypto.getRandomValues(new Uint8Array(16)), nonce = crypto.getRandomValues(new Uint8Array(12)), iter = 600000;
-  const key = await deriveKey(password, salt, iter);
+// Sella con la misma clave y sal de la copia: el PC lo abre con tu contrasena, sin tener que escribirla aqui.
+async function sealWithKey(obj, key, salt, iter) {
+  const nonce = rnd(12);
   const ct = await crypto.subtle.encrypt({name: "AES-GCM", iv: nonce, additionalData: AAD}, key, new TextEncoder().encode(JSON.stringify(obj)));
-  return {formato: "panel-movil", v: 1, kdf: "pbkdf2-sha256", iter, salt: b64(salt), nonce: b64(nonce), ct: b64(ct)};
+  return {formato: "panel-movil", v: 1, kdf: "pbkdf2-sha256", iter, salt, nonce: b64(nonce), ct: b64(ct)};
+}
+
+// ---------------- huella (WebAuthn + PRF) ----------------
+/* La huella no guarda tu contrasena. Crea una llave de acceso en el movil; al validarla con la huella,
+   el sistema devuelve un secreto que solo esa llave puede generar. Con ese secreto se cifra la clave de la copia.
+   Sin tu huella (o el bloqueo de pantalla del movil) ese secreto no existe. */
+const BIO_AAD = new TextEncoder().encode("panel-movil-huella-v1");
+async function bioWrapKey(prfOut) {
+  const base = await crypto.subtle.importKey("raw", prfOut, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: BIO_AAD}, base, {name: "AES-GCM", length: 256}, false, ["encrypt", "decrypt"]);
+}
+const bioRecord = () => idb.get("huella");
+async function bioAvailable() {
+  if (!window.PublicKeyCredential || !window.isSecureContext) return false;
+  try {
+    if (PublicKeyCredential.getClientCapabilities) { const c = await PublicKeyCredential.getClientCapabilities(); if (c["extension:prf"] === false) return false; }
+    return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+  } catch { return false; }
+}
+async function bioTouch(credId, prfSalt) {
+  const cred = await navigator.credentials.get({publicKey: {challenge: rnd(32), allowCredentials: [{type: "public-key", id: credId}], userVerification: "required", timeout: 60000, extensions: {prf: {eval: {first: prfSalt}}}}});
+  const out = cred.getClientExtensionResults().prf?.results?.first;
+  if (!out) throw new Error("sin-prf");
+  return bioWrapKey(new Uint8Array(out));
+}
+async function bioStore(wk, credId, prfSalt) {
+  const iv = rnd(12), ct = await crypto.subtle.encrypt({name: "AES-GCM", iv, additionalData: BIO_AAD}, wk, S.raw);
+  await idb.set("huella", {credId: b64(credId), prfSalt: b64(prfSalt), iv: b64(iv), ct: b64(ct), copia: S.salt, creado: new Date().toISOString()});
+}
+async function bioEnable() {
+  const prfSalt = rnd(32);
+  const cred = await navigator.credentials.create({publicKey: {
+    rp: {name: "Panel personal"}, user: {id: rnd(16), name: "Panel personal", displayName: "Panel personal"},
+    challenge: rnd(32), pubKeyCredParams: [{type: "public-key", alg: -7}, {type: "public-key", alg: -257}],
+    authenticatorSelection: {authenticatorAttachment: "platform", userVerification: "required", residentKey: "preferred"},
+    timeout: 60000, attestation: "none", extensions: {prf: {eval: {first: prfSalt}}}}});
+  const ext = cred.getClientExtensionResults().prf;
+  if (!ext || (!ext.enabled && !ext.results)) throw new Error("sin-prf");
+  const credId = new Uint8Array(cred.rawId);
+  const wk = ext.results?.first ? await bioWrapKey(new Uint8Array(ext.results.first)) : await bioTouch(credId, prfSalt);
+  await bioStore(wk, credId, prfSalt);
+  S.wrapKey = wk;
+}
+async function bioUnlock() {
+  const h = await bioRecord(), blob = await idb.get("copia");
+  const wk = await bioTouch(unb64(h.credId), unb64(h.prfSalt));
+  const raw = new Uint8Array(await crypto.subtle.decrypt({name: "AES-GCM", iv: unb64(h.iv), additionalData: BIO_AAD}, wk, unb64(h.ct)));
+  const key = await aesKey(raw);
+  startSession(blob, {key, raw, data: await openWithKey(blob, key)}, {wrapKey: wk});
+}
+async function bioDisable() {
+  const h = await bioRecord(); await idb.del("huella");
+  try { if (h && PublicKeyCredential.signalUnknownCredential) await PublicKeyCredential.signalUnknownCredential({rpId: location.hostname, credentialId: h.credId.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}); } catch {}
+}
+// Tras importar una copia nueva (clave nueva), vuelve a envolver la clave para que la huella siga sirviendo.
+async function bioRewrap() {
+  const h = await bioRecord(); if (!h) return;
+  try { const wk = S.wrapKey || await bioTouch(unb64(h.credId), unb64(h.prfSalt)); await bioStore(wk, unb64(h.credId), unb64(h.prfSalt)); S.wrapKey = wk; }
+  catch { await idb.del("huella"); toast("Huella desactivada. Puedes volver a activarla en Ajustes."); }
 }
 async function encBytes(key, bytes) { const iv = crypto.getRandomValues(new Uint8Array(12)); return {iv: b64(iv), ct: b64(await crypto.subtle.encrypt({name: "AES-GCM", iv}, key, bytes))}; }
 async function decBytes(key, e) { return new Uint8Array(await crypto.subtle.decrypt({name: "AES-GCM", iv: unb64(e.iv)}, key, unb64(e.ct))); }
 
 // ---------------- sesion ----------------
-let S = null;          // {key, data, salt, password} solo en memoria mientras esta desbloqueado
+let S = null;          // {key, raw, data, salt, iter, password?, wrapKey?} solo en memoria mientras esta desbloqueado
 let lastActive = Date.now(), hiddenAt = null;
 ["click", "touchstart", "keydown", "scroll"].forEach(e => addEventListener(e, () => lastActive = Date.now(), {passive: true}));
-document.addEventListener("visibilitychange", () => { if (document.hidden) hiddenAt = Date.now(); else { if (hiddenAt && Date.now() - hiddenAt > LOCK_AFTER_MS) lock(); hiddenAt = null; } });
+document.addEventListener("visibilitychange", () => { if (document.hidden) hiddenAt = Date.now(); else { if (S && hiddenAt && Date.now() - hiddenAt > LOCK_AFTER_MS) lock(true); hiddenAt = null; } });
 setInterval(() => { if (S && Date.now() - lastActive > LOCK_AFTER_MS * 2) lock(); }, 15000);
-function lock() { S = null; showLock(); }
+function lock(auto = false) { S = null; showLock(auto); }
+function startSession(blob, opened, extra = {}) {
+  S = {key: opened.key, raw: opened.raw, data: opened.data, salt: blob.salt, iter: blob.iter, ...extra};
+  lastActive = Date.now();
+}
 
 async function boot() {
-  if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+  if ("serviceWorker" in navigator && location.protocol === "https:") {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+    // version nueva de la app: se recarga sola, pero solo si esta bloqueada
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (!S) location.reload(); });
+  }
   const copia = await idb.get("copia");
   if (!copia) return showWelcome();
-  showLock();
+  showLock(true);
 }
 
 function lockShell(inner) {
@@ -96,23 +172,55 @@ async function importCopy(file) {
   $("#f").onsubmit = async e => {
     e.preventDefault(); $("#go").disabled = true; $("#go").textContent = "Descifrando…";
     try {
-      const pw = $("#p").value; const {key, data} = await openBlob(blob, pw);
-      await idb.set("copia", blob);
-      S = {key, data, password: pw}; lastActive = Date.now(); go("inicio");
+      const pw = $("#p").value; const opened = await openBlob(blob, pw);
+      await idb.set("copia", blob); await idb.del("huella");
+      startSession(blob, opened, {password: pw}); go("inicio");
     } catch { $("#err").textContent = "Contraseña incorrecta o archivo dañado."; $("#go").disabled = false; $("#go").textContent = "Guardar copia"; }
   };
 }
 
-function showLock() {
-  lockShell(`<div><h1>Panel bloqueado</h1><p style="margin-top:6px">Introduce tu contraseña maestra.</p></div>
+const FINGER = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true" style="vertical-align:-5px;margin-right:8px"><path d="M12 11v3a8 8 0 0 1-1.5 4.7"/><path d="M8.5 10.5a3.5 3.5 0 0 1 7 0V14a11 11 0 0 1-.8 4"/><path d="M5.5 9a6.5 6.5 0 0 1 13 0v4.5a14 14 0 0 1-.5 3.5"/><path d="M5.5 13v1a10 10 0 0 1-1 4"/></svg>`;
+async function showLock(auto = false) {
+  const h = await bioRecord(), bio = !!h && await bioAvailable();
+  lockShell(`<div><h1>Panel bloqueado</h1><p style="margin-top:6px">${bio ? "Usa tu huella o tu contraseña maestra." : "Introduce tu contraseña maestra."}</p></div>
+    ${bio ? `<button type="button" class="btn blue" id="bio">${FINGER}Desbloquear con huella</button>` : ""}
     <label class="f">Contraseña maestra<input type="password" id="p" autocomplete="current-password" required></label>
-    <div class="err" id="err"></div><button class="btn blue" id="go">Desbloquear</button>
+    <div class="err" id="err"></div><button class="btn ${bio ? "" : "blue"}" id="go"${bio ? ' style="background:transparent;color:#E6E8EC;border-color:#3A4049"' : ""}>Desbloquear${bio ? " con contraseña" : ""}</button>
     <div class="note">Se bloquea al salir de la app unos minutos. Los datos están cifrados en el teléfono.</div>`);
+  const target = () => go(location.hash.slice(1) || "inicio");
   $("#f").onsubmit = async e => {
     e.preventDefault(); $("#go").disabled = true; $("#go").textContent = "Descifrando…";
-    try { const pw = $("#p").value; const {key, data} = await openBlob(await idb.get("copia"), pw); S = {key, data, password: pw}; lastActive = Date.now(); go(location.hash.slice(1) || "inicio"); }
-    catch { $("#err").textContent = "Contraseña incorrecta."; $("#go").disabled = false; $("#go").textContent = "Desbloquear"; }
+    try { const pw = $("#p").value, blob = await idb.get("copia"); startSession(blob, await openBlob(blob, pw), {password: pw}); target(); }
+    catch { $("#err").textContent = "Contraseña incorrecta."; $("#go").disabled = false; $("#go").textContent = bio ? "Desbloquear con contraseña" : "Desbloquear"; }
   };
+  if (!bio) return;
+  const tryBio = async () => {
+    $("#bio").disabled = true; $("#err").textContent = "";
+    try { await bioUnlock(); target(); }
+    catch (e) {
+      if (!$("#bio")) return;
+      $("#bio").disabled = false;
+      $("#err").textContent = e.name === "NotAllowedError" || e.name === "AbortError" ? "" : e.name === "OperationError" ? "La huella no corresponde a esta copia. Entra con la contraseña." : "No se pudo usar la huella. Entra con la contraseña.";
+    }
+  };
+  $("#bio").onclick = tryBio;
+  if (auto && document.visibilityState === "visible") tryBio();
+}
+
+// Pide la contrasena cuando hace falta (por ejemplo, al importar una copia nueva tras entrar con huella).
+function askPassword(title, text) {
+  return new Promise(res => {
+    const o = document.createElement("div");
+    o.className = "lock"; o.style.cssText = "position:fixed;inset:0;z-index:10;min-height:0";
+    o.innerHTML = `<form><div><h1>${esc(title)}</h1><p style="margin-top:6px">${esc(text)}</p></div>
+      <label class="f">Contraseña maestra<input type="password" autocomplete="current-password" required></label>
+      <button class="btn blue">Continuar</button><button type="button" class="btn" style="background:transparent;color:#E6E8EC;border-color:#3A4049">Cancelar</button></form>`;
+    document.body.append(o);
+    const [ok, cancel] = o.querySelectorAll("button"), inp = o.querySelector("input");
+    inp.focus();
+    o.querySelector("form").onsubmit = e => { e.preventDefault(); o.remove(); res(inp.value); };
+    cancel.onclick = () => { o.remove(); res(null); };
+  });
 }
 
 function toast(msg) { const t = document.createElement("div"); t.textContent = msg; t.style.cssText = "position:fixed;left:16px;right:16px;bottom:90px;background:#15181D;color:#fff;padding:12px 14px;border-radius:10px;z-index:9;font-size:14px"; document.body.append(t); setTimeout(() => t.remove(), 3200); }
@@ -127,11 +235,13 @@ const ICON = {
 };
 async function shell(title, sub, body, tab) {
   const pend = (await idb.tickets()).filter(t => !t.enviado).length;
-  $("#root").innerHTML = `<header class="top"><div><div class="t">${title}</div><div class="s">${sub || `Copia del ${fdate(S.data.generado)} ${esc(S.data.generado.slice(11, 16))}`}</div></div><button id="lk">Bloquear</button></header>
+  $("#root").innerHTML = `<header class="top"><div><div class="t">${title}</div><div class="s">${sub || `Copia del ${fdate(S.data.generado)} ${esc(S.data.generado.slice(11, 16))}`}</div></div><div style="display:flex;gap:8px"><button id="pv" aria-label="${PRIV ? "Mostrar cifras" : "Ocultar cifras"}" aria-pressed="${PRIV}" style="padding:7px 8px">${EYE(PRIV)}</button><button id="aj" aria-label="Ajustes" title="Ajustes" style="padding:7px 8px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button><button id="lk">Bloquear</button></div></header>
     <main>${body}</main>
     <nav class="tabs" aria-label="Secciones">${[["inicio", "Inicio"], ["agenda", "Agenda"], ["contratos", "Contratos"], ["inversiones", "Inversión"], ["tickets", "Tickets"]].map(([k, l]) =>
       `<button data-go="${k}" class="${tab === k ? "on" : ""}" aria-current="${tab === k ? "page" : "false"}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[k]}</svg><span>${l}${k === "tickets" && pend ? `<span class="badge">${pend}</span>` : ""}</span></button>`).join("")}</nav>`;
-  $("#lk").onclick = lock;
+  $("#lk").onclick = () => lock();
+  $("#aj").onclick = () => go("ajustes");
+  $("#pv").onclick = () => { PRIV = !PRIV; try { localStorage.setItem("movil.privado", PRIV ? "1" : "0"); } catch {} toast(PRIV ? "Cifras ocultas" : "Cifras visibles"); const [v, ...a] = (location.hash.slice(1) || "inicio").split("/"); go(v, ...a); };
   $$("[data-go]").forEach(b => b.onclick = () => go(b.dataset.go));
 }
 function go(view, ...args) {
@@ -155,15 +265,30 @@ V.inicio = async () => {
   const inv = D.inversiones[0];
   const prox = D.agenda.filter(e => e.fecha >= today).slice(0, 5);
   const old = Math.round((Date.now() - new Date(D.generado.replace(" ", "T"))) / 864e5);
+  const offer = !(await bioRecord()) && !(await idb.get("huella-no")) && await bioAvailable();
   await shell("Resumen", null, `
+    ${offer ? `<div class="card" id="offer"><h2>${FINGER}Entrar con huella</h2><p class="small" style="margin:6px 0 12px">Desbloquea la app con tu huella en vez de escribir la contraseña. Tu contraseña no se guarda en el móvil.</p>
+      <div style="display:flex;gap:8px"><button class="btn blue" id="bioOn" style="flex:1">Activar</button><button class="btn" id="bioNo" style="flex:1">Ahora no</button></div></div>` : ""}
     ${old >= 7 ? `<div class="card" style="background:#FDF1D6;border-color:#F1DFA8">La copia tiene ${old} días. Sincroniza con el PC para actualizarla.</div>` : ""}
     <div class="kpis">
       <div class="kpi"><div class="l">Neto del piso</div><div class="v" style="color:var(--green)">${renta && cuota ? money(renta + cuota, "EUR", 0) : "—"}</div><div class="d">al mes, antes de IBI</div></div>
-      <div class="kpi"><div class="l">Cartera ${esc(inv?.simbolo || "")}</div><div class="v">${inv ? money(inv.valor, inv.divisa, 0) : "—"}</div><div class="d" style="color:${(inv?.resultado || 0) >= 0 ? "var(--green)" : "var(--red)"}">${inv ? `${inv.resultado >= 0 ? "+" : ""}${money(inv.resultado)}` : ""}</div></div></div>
+      <div class="kpi"><div class="l">Cartera ${esc(inv?.simbolo || "")}</div><div class="v">${inv ? money(inv.valor, inv.divisa, 0) : "—"}</div><div class="d" style="color:${(inv?.resultado || 0) >= 0 ? "var(--green)" : "var(--red)"}">${inv ? `${inv.resultado >= 0 && !PRIV ? "+" : ""}${money(inv.resultado)}` : ""}</div></div></div>
     <section class="card"><div style="display:flex;justify-content:space-between;align-items:baseline"><h2>Próximos cobros</h2><button class="back" data-go2="agenda">Ver agenda</button></div>${prox.map(evRow).join("") || `<p class="small">Nada próximo.</p>`}</section>
-    <section class="card"><h2>Avisos</h2>${D.avisos.slice(0, 6).map(a => `<div class="row" ${a.contrato_id ? `data-c="${a.contrato_id}"` : ""} style="align-items:flex-start;cursor:pointer"><div><div class="b">${esc(a.titulo)}</div><div class="small">${esc(a.detalle || "")}${a.fecha ? " · " + fdate(a.fecha) : ""}</div></div><span class="tag ${a.nivel}">${NIVEL[a.nivel]}</span></div>`).join("")}</section>`, "inicio");
+    <section class="card"><h2>Avisos</h2>${D.avisos.slice(0, 6).map(a => `<div class="row" ${a.contrato_id ? `data-c="${a.contrato_id}"` : ""} style="align-items:flex-start;cursor:pointer"><div><div class="b">${esc(a.titulo)}</div><div class="small">${[esc(a.detalle || ""), a.fecha ? fdate(a.fecha) : ""].filter(Boolean).join(" · ")}</div></div><span class="tag ${a.nivel}">${NIVEL[a.nivel]}</span></div>`).join("")}</section>`, "inicio");
   bindRows(); $$("[data-go2]").forEach(b => b.onclick = () => go(b.dataset.go2));
+  if (offer) {
+    $("#bioNo").onclick = async () => { await idb.set("huella-no", 1); $("#offer").remove(); toast("Puedes activarla cuando quieras en Ajustes."); };
+    $("#bioOn").onclick = () => activarHuella($("#bioOn"), () => $("#offer").remove());
+  }
 };
+async function activarHuella(btn, done) {
+  btn.disabled = true;
+  try { await bioEnable(); toast("Huella activada"); done(); }
+  catch (e) {
+    btn.disabled = false;
+    toast(e.message === "sin-prf" ? "Este móvil no permite usar la huella de forma segura para esta app." : e.name === "NotAllowedError" ? "Cancelado." : "No se pudo activar la huella.");
+  }
+}
 
 let RANGO = 30, FILTRO = "todo";
 V.agenda = async () => {
@@ -197,8 +322,8 @@ V.contrato = async id => {
   await shell(esc(c.titulo), esc([TIPO[c.tipo], c.activo].filter(Boolean).join(" · ")), `
     <button class="back" id="bk">← Contratos</button>
     ${c.resumen ? `<div class="card">${esc(c.resumen)}</div>` : ""}
-    ${av.length ? `<section class="card"><h2>Avisos</h2>${av.map(a => `<div class="row" style="align-items:flex-start"><div><div class="b">${esc(a.titulo)}</div><div class="small">${esc(a.detalle || "")}${a.fecha ? " · " + fdate(a.fecha) : ""}</div></div><span class="tag ${a.nivel}">${NIVEL[a.nivel]}</span></div>`).join("")}</section>` : ""}
-    <section class="card"><h2>Condiciones</h2>${c.condiciones.map(x => `<div class="fact"><div class="l">${esc(x.campo)}</div><div class="v">${x.valor ? esc(x.valor) : `<span class="pend">Pendiente</span>`}</div>${x.fuente ? `<div class="small">${esc(x.fuente)}</div>` : ""}</div>`).join("")}</section>
+    ${av.length ? `<section class="card"><h2>Avisos</h2>${av.map(a => `<div class="row" style="align-items:flex-start"><div><div class="b">${esc(a.titulo)}</div><div class="small">${[esc(a.detalle || ""), a.fecha ? fdate(a.fecha) : ""].filter(Boolean).join(" · ")}</div></div><span class="tag ${a.nivel}">${NIVEL[a.nivel]}</span></div>`).join("")}</section>` : ""}
+    <section class="card"><h2>Condiciones</h2>${c.condiciones.map(x => `<div class="fact"><div class="l">${esc(x.campo)}</div><div class="v">${x.valor ? (PRIV ? esc(x.valor).replace(/[+-]?\d[\d.,]*\s?(€|CHF|EUR|\$)/g, "•••• $1") : esc(x.valor)) : `<span class="pend">Pendiente</span>`}</div>${x.fuente ? `<div class="small">${esc(x.fuente)}</div>` : ""}</div>`).join("")}</section>
     ${c.recurrentes.length ? `<section class="card"><h2>Pagos</h2>${c.recurrentes.map(r => `<div class="row"><div><div style="font-weight:500">${esc(r.concepto)}</div><div class="small">${r.mes ? `Anual, ${r.dia}/${r.mes}` : `Día ${r.dia} de cada mes`}</div></div><div class="b">${signed(r.importe, r.divisa)}</div></div>`).join("")}</section>` : ""}
     <p class="small">Los documentos se quedan en el PC.</p>`, "contratos");
   $("#bk").onclick = () => go("contratos");
@@ -206,12 +331,12 @@ V.contrato = async id => {
 
 V.inversiones = async () => {
   await shell("Inversiones", null, S.data.inversiones.map(i => `
-    <div class="kpis"><div class="kpi"><div class="l">${esc(i.nombre)}</div><div class="v">${new Intl.NumberFormat("es-ES", {maximumFractionDigits: 8}).format(i.cantidad)} ${esc(i.simbolo)}</div><div class="d">${esc(i.plataforma || "")}</div></div>
-      <div class="kpi"><div class="l">Valor</div><div class="v">${money(i.valor, i.divisa)}</div><div class="d" style="color:${i.resultado >= 0 ? "var(--green)" : "var(--red)"}">${i.resultado >= 0 ? "+" : ""}${money(i.resultado)}</div></div>
+    <div class="kpis"><div class="kpi"><div class="l">${esc(i.nombre)}</div><div class="v">${qtyM(i.cantidad, i.simbolo)}</div><div class="d">${esc(i.plataforma || "")}</div></div>
+      <div class="kpi"><div class="l">Valor</div><div class="v">${money(i.valor, i.divisa)}</div><div class="d" style="color:${i.resultado >= 0 ? "var(--green)" : "var(--red)"}">${i.resultado >= 0 && !PRIV ? "+" : ""}${money(i.resultado)}</div></div>
       <div class="kpi"><div class="l">Invertido</div><div class="v">${money(i.invertido, i.divisa)}</div></div>
       <div class="kpi"><div class="l">Precio medio</div><div class="v">${money(i.precio_medio, i.divisa, 0)}</div></div></div>
     <p class="small" style="margin:0">Valor a ${money(i.precio, i.divisa, 0)} (${esc(i.precio_fuente || "")}, ${esc(i.precio_fecha || "")}).</p>
-    <section class="card"><h2>Operaciones</h2>${i.operaciones.map(o => `<div class="row"><div><div style="font-weight:500">${o.tipo === "compra" ? "Compra" : "Venta"} · ${new Intl.NumberFormat("es-ES", {maximumFractionDigits: 8}).format(o.cantidad)} ${esc(i.simbolo)}</div><div class="small">${fdate(o.fecha)} ${o.fecha.slice(11, 16)} · a ${money(o.precio, i.divisa, 0)}</div></div><div class="b">${money(o.importe, i.divisa)}</div></div>`).join("")}</section>`).join("") || `<div class="card">Sin inversiones.</div>`, "inversiones");
+    <section class="card"><h2>Operaciones</h2>${i.operaciones.map(o => `<div class="row"><div><div style="font-weight:500">${o.tipo === "compra" ? "Compra" : "Venta"} · ${qtyM(o.cantidad, i.simbolo)}</div><div class="small">${fdate(o.fecha)} ${o.fecha.slice(11, 16)} · a ${money(o.precio, i.divisa, 0)}</div></div><div class="b">${money(o.importe, i.divisa)}</div></div>`).join("")}</section>`).join("") || `<div class="card">Sin inversiones.</div>`, "inversiones");
 };
 
 // ---------------- tickets ----------------
@@ -242,9 +367,7 @@ V.tickets = async () => {
     <section class="card"><div style="display:flex;justify-content:space-between;align-items:baseline"><h2>Pendientes</h2><span class="small">${pend.length}</span></div>
       ${pend.map(row).join("") || `<p class="small">No hay tickets pendientes.</p>`}
       ${pend.length ? `<button class="btn blue" id="send" style="margin-top:12px">Enviar al PC</button><p class="small" style="margin:8px 0 0">Crea un archivo cifrado y lo comparte. Elige Quick Share y tu PC; en el panel, Ajustes › Importar tickets del móvil.</p>` : ""}</section>
-    ${sent.length ? `<section class="card"><div style="display:flex;justify-content:space-between;align-items:baseline"><h2>Enviados</h2><button class="back" id="clean">Vaciar enviados</button></div>${sent.map(row).join("")}</section>` : ""}
-    <section class="card"><h2>Actualizar copia</h2><p class="small" style="margin:6px 0 12px">Abre aquí la copia nueva que prepares en el PC.</p>
-      <label class="btn" style="cursor:pointer">Importar copia nueva<input type="file" id="upd" accept=".panel,application/octet-stream,application/json" hidden></label></section>`, "tickets");
+    ${sent.length ? `<section class="card"><div style="display:flex;justify-content:space-between;align-items:baseline"><h2>Enviados</h2><button class="back" id="clean">Vaciar enviados</button></div>${sent.map(row).join("")}</section>` : ""}`, "tickets");
   let photo = null;
   $("#cam").onchange = async () => {
     const f = $("#cam").files[0]; if (!f) return;
@@ -258,21 +381,12 @@ V.tickets = async () => {
   };
   $$("[data-del]").forEach(b => b.onclick = async () => { if (confirm("¿Borrar este ticket del móvil?")) { await idb.delTicket(b.dataset.del); V.tickets(); } });
   $("#clean") && ($("#clean").onclick = async () => { for (const t of sent) await idb.delTicket(t.id); V.tickets(); });
-  $("#upd").onchange = async () => {
-    const f = $("#upd").files[0]; if (!f) return;
-    try {
-      const blob = JSON.parse(await f.text()); const {key, data} = await openBlob(blob, S.password);
-      // los tickets pendientes se vuelven a cifrar con la clave nueva
-      for (const t of await idb.tickets()) { const raw = await decBytes(S.key, t.img); t.img = await encBytes(key, raw); await idb.putTicket(t); }
-      await idb.set("copia", blob); S.key = key; S.data = data; toast("Copia actualizada"); go("inicio");
-    } catch { toast("No se pudo abrir: ¿es una copia de este panel con la misma contraseña?"); }
-  };
   $("#send") && ($("#send").onclick = async () => {
     $("#send").disabled = true; $("#send").textContent = "Cifrando…";
     try {
       const out = [];
       for (const t of pend) out.push({nombre: `Ticket ${t.fecha.slice(8, 10)}/${t.fecha.slice(5, 7)} ${t.nota || ""}`.trim(), fecha: t.fecha, mime: "image/jpeg", nota: t.nota, importe: t.importe, data: b64(await decBytes(S.key, t.img))});
-      const blob = await seal({tickets: out, desde: "movil", creado: new Date().toISOString()}, S.password);
+      const blob = await sealWithKey({tickets: out, desde: "movil", creado: new Date().toISOString()}, S.key, S.salt, S.iter);
       const name = `panel-tickets-${ymd(new Date())}.panel`;
       const file = new File([JSON.stringify(blob)], name, {type: "application/octet-stream"});
       if (navigator.canShare && navigator.canShare({files: [file]})) await navigator.share({files: [file], title: "Tickets para el panel"});
@@ -281,6 +395,36 @@ V.tickets = async () => {
       toast("Archivo de tickets listo"); V.tickets();
     } catch (e) { toast(e.name === "AbortError" ? "Envío cancelado" : "No se pudo crear el archivo"); $("#send").disabled = false; $("#send").textContent = "Enviar al PC"; }
   });
+};
+
+// ---------------- ajustes ----------------
+V.ajustes = async () => {
+  const h = await bioRecord(), can = await bioAvailable();
+  await shell("Ajustes", null, `
+    <section class="card"><h2>Actualizar copia</h2><p class="small" style="margin:6px 0 12px">Abre aquí la copia nueva que prepares en el PC (Ajustes › App del móvil).</p>
+      <label class="btn" style="cursor:pointer">Importar copia nueva<input type="file" id="upd" accept=".panel,application/octet-stream,application/json" hidden></label></section>
+    <section class="card"><h2>Desbloqueo con huella</h2>
+      <p class="small" style="margin:6px 0 12px">${h ? `Activado desde el ${fdate(h.creado)}. La app se abre con tu huella; la contraseña sigue funcionando.` : can ? "Entra con tu huella en vez de escribir la contraseña. La contraseña no se guarda en el móvil." : "Este móvil o navegador no permite usar la huella de forma segura para esta app."}</p>
+      ${h ? `<button class="btn" id="bioOff">Desactivar huella</button>` : can ? `<button class="btn blue" id="bioOn">${FINGER}Activar huella</button>` : ""}</section>
+    <section class="card"><h2>Seguridad</h2><p class="small" style="margin:6px 0 0">Los datos están cifrados en el teléfono (AES-256). Se bloquea a los 3 minutos fuera de la app o 6 minutos sin uso. Sin conexión con internet: la copia solo llega desde tu PC.</p></section>`, "");
+  $("#bioOn") && ($("#bioOn").onclick = () => activarHuella($("#bioOn"), () => V.ajustes()));
+  $("#bioOff") && ($("#bioOff").onclick = async () => { await bioDisable(); toast("Huella desactivada"); V.ajustes(); });
+  $("#upd").onchange = async () => {
+    const f = $("#upd").files[0]; if (!f) return;
+    let blob;
+    try { blob = JSON.parse(await f.text()); if (blob.formato !== "panel-movil") throw 0; } catch { return toast("Ese archivo no es una copia del panel."); }
+    const pw = S.password || await askPassword("Confirma la contraseña", "Para abrir la copia nueva, la de tu panel del PC.");
+    if (!pw) return;
+    try {
+      const opened = await openBlob(blob, pw);
+      // los tickets se vuelven a cifrar con la clave nueva
+      for (const t of await idb.tickets()) { const raw = await decBytes(S.key, t.img); t.img = await encBytes(opened.key, raw); await idb.putTicket(t); }
+      await idb.set("copia", blob);
+      startSession(blob, opened, {password: pw, wrapKey: S.wrapKey});
+      await bioRewrap();
+      toast("Copia actualizada"); go("inicio");
+    } catch { toast("No se pudo abrir: ¿es una copia de este panel con la misma contraseña?"); }
+  };
 };
 
 boot();
